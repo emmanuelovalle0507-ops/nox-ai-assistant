@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Env files (NEVER commit secrets)
+.env
+.env.local
+.env.production
+backend/.env
+frontend/.env.local
+
+# Database
+backend/chroma_db/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+
+# Next.js
+frontend/.next/
+frontend/node_modules/
+node_modules/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+
+# Temp files
+backend/start.py
+backend/run_server.bat
+backend/test_models.py
