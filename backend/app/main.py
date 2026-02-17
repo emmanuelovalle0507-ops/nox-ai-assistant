@@ -8,7 +8,7 @@ from app.routers import chat, conversations, mcp, rag, voice
 def create_app() -> FastAPI:
     settings = get_settings()
 
-    app = FastAPI(title="AI Assistant API", version="0.1.0")
+    app = FastAPI(title="Nox AI Assistant API", version="1.0.0")
 
     app.add_middleware(
         CORSMiddleware,
