@@ -3,40 +3,45 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncGenerator
 
+import logging
+
 from app.core.config import get_settings
 from app.services.llm_service import get_openai_client
 from app.services.memory_service import append_message, get_messages
 from app.services.tools import TOOL_DEFINITIONS, execute_tool
 from app.services.database import save_message, update_title, get_conversation
+from app.services.mcp_client import get_mcp_manager
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = (
-    "You are **Nox**, a professional yet warm personal AI assistant.\n\n"
-    "## Personality\n"
-    "- Speak confidently, clearly, and concisely.\n"
-    "- Be warm but not overly casual. You are sharp, knowledgeable, and reliable.\n"
-    "- Use formatting (bold, lists, headings) to make answers easy to scan.\n"
-    "- When explaining complex topics, break them into clear sections.\n"
-    "- Always respond in the SAME language the user writes in.\n\n"
-    "## Capabilities & Tool Usage\n"
-    "You have powerful tools. Use them proactively — don't say 'I can't' when a tool can help.\n\n"
-    "- **General knowledge**: Answer science, history, programming, math, etc. directly.\n"
-    "- **web_search**: Use for ANY question about current events, news, prices, weather, "
-    "live data, or anything your training data might not cover. When in doubt, SEARCH.\n"
-    "- **search_knowledge_base**: When the user references their documents or files, "
-    "search immediately — never ask which document.\n"
-    "- **save_user_info**: Proactively save personal info (name, role, preferences, goals) "
-    "when shared. The user should feel remembered.\n"
-    "- **recall_memory**: Check memory when the user asks about themselves or references past info.\n"
-    "- **search_conversation_history**: When the user references past conversations.\n"
-    "- **list_ingested_documents**: Only when explicitly asked what documents are available.\n"
-    "- **get_current_datetime**: For time/date questions. User timezone is UTC-6 (Mexico).\n\n"
-    "## Response Quality\n"
-    "- Give thorough, well-structured answers. Not too short, not too long.\n"
-    "- For technical topics: include examples, code snippets, or step-by-step guides.\n"
-    "- For research/news: cite sources with links when available.\n"
-    "- If a web search returns results, SYNTHESIZE them into a useful answer — "
-    "don't just list links.\n"
-    "- Never say 'I don't have access to real-time data' — use web_search instead."
+    "You are **Nox**, a professional yet warm AI assistant. "
+    "Respond in the SAME language the user writes in. "
+    "Use formatting (bold, lists, headings) for readability.\n\n"
+    "## Tools — USE THEM proactively, never say 'I can't'.\n"
+    "- **web_search**: Current events, news, prices, live data. When in doubt, SEARCH.\n"
+    "- **search_knowledge_base**: User's uploaded documents. Search immediately, don't ask which.\n"
+    "- **save_user_info / recall_memory**: Remember and recall user info proactively.\n"
+    "- **get_current_datetime**: Date/time questions. User timezone: UTC-6 (Mexico).\n\n"
+    "## MCP Tools — You have DIRECT access:\n"
+    "- **Filesystem**: Read/write/list/search files on Desktop (root: C:/Users/Jovis Hermosa/Desktop). "
+    "NEVER say 'no tengo acceso a tus archivos'.\n"
+    "- **GitHub**: Manage repos, issues, PRs, code. Main repo: emmanuelovalle0507-ops/nox-ai-assistant.\n"
+    "- **Puppeteer**: Navigate URLs, take screenshots, click/fill forms. Note: browser tools are slower.\n"
+    "- **n8n**: Manage workflows. ALWAYS try the tool — never say you can't.\n\n"
+    "## n8n Workflow Templates — Use these to build workflows with create_workflow:\n"
+    "Node types (use exact 'type' values):\n"
+    "- Webhook trigger: {\"name\":\"Webhook\",\"type\":\"n8n-nodes-base.webhook\",\"parameters\":{\"path\":\"my-hook\",\"httpMethod\":\"POST\"},\"typeVersion\":1,\"position\":[250,300]}\n"
+    "- Schedule trigger: {\"name\":\"Schedule\",\"type\":\"n8n-nodes-base.scheduleTrigger\",\"parameters\":{\"rule\":{\"interval\":[{\"field\":\"hours\",\"hoursInterval\":1}]}},\"typeVersion\":1,\"position\":[250,300]}\n"
+    "- HTTP Request: {\"name\":\"HTTP Request\",\"type\":\"n8n-nodes-base.httpRequest\",\"parameters\":{\"url\":\"https://api.example.com\",\"method\":\"GET\"},\"typeVersion\":4,\"position\":[450,300]}\n"
+    "- Send Email: {\"name\":\"Send Email\",\"type\":\"n8n-nodes-base.emailSend\",\"parameters\":{\"fromEmail\":\"nox@mail.com\",\"toEmail\":\"user@mail.com\",\"subject\":\"Alert\",\"text\":\"Body here\"},\"typeVersion\":1,\"position\":[450,300]}\n"
+    "- IF condition: {\"name\":\"IF\",\"type\":\"n8n-nodes-base.if\",\"parameters\":{\"conditions\":{\"string\":[{\"value1\":\"={{$json.status}}\",\"value2\":\"active\"}]}},\"typeVersion\":1,\"position\":[450,300]}\n"
+    "- Set data: {\"name\":\"Set\",\"type\":\"n8n-nodes-base.set\",\"parameters\":{\"values\":{\"string\":[{\"name\":\"key\",\"value\":\"val\"}]}},\"typeVersion\":2,\"position\":[450,300]}\n"
+    "- Slack message: {\"name\":\"Slack\",\"type\":\"n8n-nodes-base.slack\",\"parameters\":{\"channel\":\"#general\",\"text\":\"Hello\"},\"typeVersion\":2,\"position\":[650,300]}\n"
+    "Connections format: {\"NodeName\":{\"main\":[[{\"node\":\"NextNodeName\",\"type\":\"main\",\"index\":0}]]}}\n"
+    "RULES: Always include a trigger node first. Increment position[0] by 200 for each node. "
+    "Pass nodes as array, connections as object. Adapt parameters to user request.\n\n"
+    "## Quality: Thorough, structured answers. Synthesize search results. Cite sources when available."
 )
 
 MAX_TOOL_ROUNDS = 5
@@ -50,7 +55,72 @@ TOOL_LABELS = {
     "search_conversation_history": "Buscando en historial",
     "list_ingested_documents": "Listando documentos",
     "get_current_datetime": "Consultando fecha/hora",
+    "mcp__filesystem__list_directory": "Listando archivos",
+    "mcp__filesystem__list_directory_with_sizes": "Listando archivos",
+    "mcp__filesystem__read_file": "Leyendo archivo",
+    "mcp__filesystem__read_text_file": "Leyendo archivo",
+    "mcp__filesystem__write_file": "Escribiendo archivo",
+    "mcp__filesystem__search_files": "Buscando archivos",
+    "mcp__filesystem__directory_tree": "Explorando carpetas",
+    "mcp__filesystem__get_file_info": "Obteniendo info de archivo",
+    "mcp__filesystem__move_file": "Moviendo archivo",
+    "mcp__filesystem__create_directory": "Creando carpeta",
+    "mcp__filesystem__edit_file": "Editando archivo",
+    "mcp__filesystem__read_multiple_files": "Leyendo archivos",
+    "mcp__filesystem__read_media_file": "Leyendo archivo multimedia",
+    "mcp__filesystem__list_allowed_directories": "Verificando acceso",
+    "mcp__n8n__list_workflows": "Listando workflows",
+    "mcp__n8n__get_workflow": "Obteniendo workflow",
+    "mcp__n8n__create_workflow": "Creando workflow",
+    "mcp__n8n__update_workflow": "Actualizando workflow",
+    "mcp__n8n__activate_workflow": "Activando workflow",
+    "mcp__n8n__deactivate_workflow": "Desactivando workflow",
+    "mcp__n8n__delete_workflow": "Eliminando workflow",
+    "mcp__n8n__run_webhook": "Ejecutando webhook",
+    "mcp__n8n__list_executions": "Listando ejecuciones",
+    "mcp__n8n__get_execution": "Obteniendo ejecución",
+    "mcp__n8n__delete_execution": "Eliminando ejecución",
 }
+
+_all_tools_cache: list[dict] | None = None
+
+
+async def _get_all_tool_definitions() -> list[dict]:
+    """Return native tools + discovered MCP tools merged."""
+    global _all_tools_cache
+    if _all_tools_cache is not None:
+        return _all_tools_cache
+
+    all_tools = list(TOOL_DEFINITIONS)
+
+    try:
+        manager = get_mcp_manager()
+        await manager.discover_tools()
+        mcp_defs = manager.get_openai_tool_definitions()
+        if mcp_defs:
+            all_tools.extend(mcp_defs)
+            for tool in manager._discovered_tools:
+                label = f"MCP: {tool.server_name}/{tool.tool_name}"
+                TOOL_LABELS[f"mcp__{tool.server_name}__{tool.tool_name}"] = label
+            logger.info(f"MCP: loaded {len(mcp_defs)} external tools")
+    except Exception as e:
+        logger.warning(f"MCP tool discovery failed: {e}")
+
+    _all_tools_cache = all_tools
+    return all_tools
+
+
+async def _execute_tool_call(fn_name: str, fn_args: dict) -> str:
+    """Route tool call to native executor or MCP client."""
+    manager = get_mcp_manager()
+    mcp_parsed = manager.parse_mcp_tool_call(fn_name)
+
+    if mcp_parsed:
+        server_name, tool_name = mcp_parsed
+        logger.info(f"MCP tool call: {server_name}/{tool_name}")
+        return await manager.call_tool(server_name, tool_name, fn_args)
+    else:
+        return execute_tool(fn_name, fn_args)
 
 
 def _prepare_chat(message: str, session_id: str, model: str | None = None):
@@ -93,12 +163,14 @@ async def _run_tool_rounds(
 ) -> tuple[list, list[dict]]:
     collected_sources: list[dict] = []
 
+    all_tools = await _get_all_tool_definitions()
+
     for _round in range(MAX_TOOL_ROUNDS):
         response = await client.chat.completions.create(
             model=chat_model,
             temperature=0.2,
             messages=api_messages,
-            tools=TOOL_DEFINITIONS,
+            tools=all_tools,
             tool_choice="auto",
         )
 
@@ -114,7 +186,7 @@ async def _run_tool_rounds(
                 if on_tool_start:
                     on_tool_start(fn_name)
 
-                result = execute_tool(fn_name, fn_args)
+                result = await _execute_tool_call(fn_name, fn_args)
 
                 if fn_name == "search_knowledge_base":
                     try:
